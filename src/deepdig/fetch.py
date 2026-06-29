@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass
 from mimetypes import guess_type
 from pathlib import Path
+import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -77,7 +78,7 @@ def fetch_url(
 
     request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.3"})
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with urlopen(request, timeout=timeout, context=ssl_context()) as response:
             body = response.read(max_bytes + 1)
             if len(body) > max_bytes:
                 body = body[:max_bytes]
@@ -96,3 +97,11 @@ def fetch_url(
     except (URLError, TimeoutError, OSError) as exc:
         elapsed = int((time.perf_counter() - start) * 1000)
         return FetchResult(url, None, None, b"", elapsed, str(exc))
+
+
+def ssl_context() -> ssl.SSLContext | None:
+    try:
+        import certifi
+    except Exception:
+        return None
+    return ssl.create_default_context(cafile=certifi.where())
