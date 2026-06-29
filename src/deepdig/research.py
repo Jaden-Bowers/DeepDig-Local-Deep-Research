@@ -3,18 +3,23 @@ from __future__ import annotations
 import json
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import db
+from .arxiv import search_arxiv
+from .documents import convert_local_document, suffix_for_document
 from .fetch import RobotsCache, fetch_url
+from .github import search_github_issues
 from .html_extract import extract_html, text_to_markdown
 from .llm import LLMClient, extract_finding_cards, plan_queries, synthesize_report
+from .openalex import search_openalex
 from .scoring import chunk_text, novelty_score, score_url, simhash, sparse_hash_vector
 from .searxng import search as searxng_search
 from .sitemap import discover_from_sitemap
+from .stackexchange import search_stackexchange
 from .util import estimate_tokens, read_json, safe_filename, sha256_bytes, sha256_text, slugify, utc_now, write_json
 
 
@@ -36,6 +41,21 @@ class RunConfig:
     extract_claims: bool
     claim_score_threshold: float
     claim_limit: int
+    local_documents: list[str] = field(default_factory=list)
+    arxiv_enabled: bool = False
+    arxiv_queries: list[str] = field(default_factory=list)
+    arxiv_max_results: int = 50
+    github_enabled: bool = False
+    github_queries: list[str] = field(default_factory=list)
+    github_max_results: int = 30
+    openalex_enabled: bool = False
+    openalex_queries: list[str] = field(default_factory=list)
+    openalex_max_results: int = 25
+    stackexchange_enabled: bool = False
+    stackexchange_queries: list[str] = field(default_factory=list)
+    stackexchange_site: str = "stackoverflow"
+    stackexchange_max_results: int = 30
+    mailing_list_queries: list[str] = field(default_factory=list)
 
 
 def create_run_dir(goal: str, out: str | None) -> Path:
@@ -69,8 +89,23 @@ def run_config_dict(config: RunConfig) -> dict[str, Any]:
         "effective_source_target": max(config.max_urls, config.min_sources),
         "max_depth": config.max_depth,
         "seed_urls": config.seed_urls,
+        "local_documents": config.local_documents,
         "sitemap_urls": config.sitemap_urls,
         "searxng_url": config.searxng_url,
+        "arxiv_enabled": config.arxiv_enabled,
+        "arxiv_queries": config.arxiv_queries,
+        "arxiv_max_results": config.arxiv_max_results,
+        "github_enabled": config.github_enabled,
+        "github_queries": config.github_queries,
+        "github_max_results": config.github_max_results,
+        "openalex_enabled": config.openalex_enabled,
+        "openalex_queries": config.openalex_queries,
+        "openalex_max_results": config.openalex_max_results,
+        "stackexchange_enabled": config.stackexchange_enabled,
+        "stackexchange_queries": config.stackexchange_queries,
+        "stackexchange_site": config.stackexchange_site,
+        "stackexchange_max_results": config.stackexchange_max_results,
+        "mailing_list_queries": config.mailing_list_queries,
         "llm_base_url": config.llm_base_url,
         "llm_model": config.llm_model,
         "disable_llm": config.disable_llm,
@@ -119,6 +154,21 @@ def resume_run(run_dir: Path, *, llm_base_url: str | None, llm_model: str | None
         extract_claims=bool(stored.get("extract_claims", True)),
         claim_score_threshold=float(stored.get("claim_score_threshold", 8.0)),
         claim_limit=int(stored.get("claim_limit", 24)),
+        local_documents=list(stored.get("local_documents", [])),
+        arxiv_enabled=bool(stored.get("arxiv_enabled", False)),
+        arxiv_queries=list(stored.get("arxiv_queries", [])),
+        arxiv_max_results=int(stored.get("arxiv_max_results", 50)),
+        github_enabled=bool(stored.get("github_enabled", False)),
+        github_queries=list(stored.get("github_queries", [])),
+        github_max_results=int(stored.get("github_max_results", 30)),
+        openalex_enabled=bool(stored.get("openalex_enabled", False)),
+        openalex_queries=list(stored.get("openalex_queries", [])),
+        openalex_max_results=int(stored.get("openalex_max_results", 25)),
+        stackexchange_enabled=bool(stored.get("stackexchange_enabled", False)),
+        stackexchange_queries=list(stored.get("stackexchange_queries", [])),
+        stackexchange_site=str(stored.get("stackexchange_site", "stackoverflow")),
+        stackexchange_max_results=int(stored.get("stackexchange_max_results", 30)),
+        mailing_list_queries=list(stored.get("mailing_list_queries", [])),
     )
     client = open_client(config)
     db.update_run_status(conn, "running")
@@ -142,6 +192,22 @@ def seed_frontier(conn, config: RunConfig, plan: dict[str, Any]) -> None:
                 "priority_score": score_url(url, config.goal),
             }
         )
+    for document in config.local_documents:
+        path = Path(document).expanduser().resolve()
+        if not path.exists():
+            append_event(config.run_dir, "local_document_missing", {"path": str(path)})
+            continue
+        url = path.as_uri()
+        rows.append(
+            {
+                "url": url,
+                "parent_url": None,
+                "discovery_query": "local document",
+                "source_type": "local-document",
+                "depth": 0,
+                "priority_score": score_url(url, config.goal, path.name),
+            }
+        )
     if config.searxng_url:
         for query in plan.get("queries", [])[:12]:
             try:
@@ -159,6 +225,97 @@ def seed_frontier(conn, config: RunConfig, plan: dict[str, Any]) -> None:
                         "priority_score": score_url(item["url"], config.goal, item.get("title", "")),
                     }
                 )
+        for query in config.mailing_list_queries:
+            scoped_query = f"({query}) (site:mail-archive.com OR site:marc.info OR site:lists.gnu.org OR site:lore.kernel.org)"
+            try:
+                results = searxng_search(config.searxng_url, scoped_query, limit=20)
+            except Exception as exc:
+                append_event(config.run_dir, "connector_error", {"connector": "mailing-list", "query": query, "error": str(exc)})
+                continue
+            for item in results:
+                rows.append(
+                    {
+                        "url": item["url"],
+                        "parent_url": None,
+                        "discovery_query": scoped_query,
+                        "source_type": "mailing-list-search",
+                        "depth": 0,
+                        "priority_score": score_url(item["url"], config.goal, item.get("title", "")),
+                    }
+                )
+    for query in connector_queries(config.arxiv_enabled, config.arxiv_queries, plan):
+        try:
+            results = search_arxiv(query, max_results=config.arxiv_max_results)
+        except Exception as exc:
+            append_event(config.run_dir, "connector_error", {"connector": "arxiv", "query": query, "error": str(exc)})
+            continue
+        for item in results:
+            url = item.pdf_url or item.url
+            rows.append(
+                {
+                    "url": url,
+                    "parent_url": None,
+                    "discovery_query": query,
+                    "source_type": "arxiv",
+                    "depth": 0,
+                    "priority_score": score_url(url, config.goal, f"{item.title} {item.summary}"),
+                }
+            )
+    for query in connector_queries(config.github_enabled, config.github_queries, plan):
+        try:
+            results = search_github_issues(query, max_results=config.github_max_results)
+        except Exception as exc:
+            append_event(config.run_dir, "connector_error", {"connector": "github", "query": query, "error": str(exc)})
+            continue
+        for item in results:
+            rows.append(
+                {
+                    "url": item.url,
+                    "parent_url": None,
+                    "discovery_query": query,
+                    "source_type": "github-issue",
+                    "depth": 0,
+                    "priority_score": score_url(item.url, config.goal, f"{item.title} {item.body}"),
+                }
+            )
+    for query in connector_queries(config.openalex_enabled, config.openalex_queries, plan):
+        try:
+            results = search_openalex(query, max_results=config.openalex_max_results)
+        except Exception as exc:
+            append_event(config.run_dir, "connector_error", {"connector": "openalex", "query": query, "error": str(exc)})
+            continue
+        for item in results:
+            rows.append(
+                {
+                    "url": item.url,
+                    "parent_url": None,
+                    "discovery_query": query,
+                    "source_type": "openalex",
+                    "depth": 0,
+                    "priority_score": score_url(item.url, config.goal, f"{item.title} {item.abstract}"),
+                }
+            )
+    for query in connector_queries(config.stackexchange_enabled, config.stackexchange_queries, plan):
+        try:
+            results = search_stackexchange(
+                query,
+                site=config.stackexchange_site,
+                max_results=config.stackexchange_max_results,
+            )
+        except Exception as exc:
+            append_event(config.run_dir, "connector_error", {"connector": "stackexchange", "query": query, "error": str(exc)})
+            continue
+        for item in results:
+            rows.append(
+                {
+                    "url": item.url,
+                    "parent_url": None,
+                    "discovery_query": query,
+                    "source_type": "stackexchange",
+                    "depth": 0,
+                    "priority_score": score_url(item.url, config.goal, f"{item.title} {' '.join(item.tags)}"),
+                }
+            )
     for sitemap_url in config.sitemap_urls:
         for item in discover_from_sitemap(sitemap_url, limit=500):
             rows.append(
@@ -171,14 +328,29 @@ def seed_frontier(conn, config: RunConfig, plan: dict[str, Any]) -> None:
                     "priority_score": score_url(item.url, config.goal),
                 }
             )
-    db.add_many_frontier(conn, rows)
+    added = db.add_many_frontier(conn, rows)
+    append_event(config.run_dir, "frontier_seeded", {"discovered": len(rows), "added": added})
+
+
+def connector_queries(enabled: bool, explicit_queries: list[str], plan: dict[str, Any]) -> list[str]:
+    queries = [query for query in explicit_queries if query.strip()]
+    if enabled:
+        queries.extend(str(query) for query in plan.get("queries", [])[:8])
+    seen = set()
+    unique = []
+    for query in queries:
+        normalized = " ".join(query.split())
+        if normalized and normalized.lower() not in seen:
+            seen.add(normalized.lower())
+            unique.append(normalized)
+    return unique
 
 
 def crawl_loop(conn, config: RunConfig) -> None:
     robots = RobotsCache()
     processed = db.counts(conn)["frontier_fetched"]
     target_sources = max(config.max_urls, config.min_sources)
-    last_host = None
+    last_request_by_host: dict[str, float] = {}
     exhausted_before_minimum = False
     while processed < target_sources:
         row = db.next_pending(conn)
@@ -186,10 +358,13 @@ def crawl_loop(conn, config: RunConfig) -> None:
             exhausted_before_minimum = processed < config.min_sources
             break
         url = row["url"]
-        host = urlsplit(url).netloc
-        if last_host == host and config.request_delay > 0:
-            time.sleep(config.request_delay)
-        last_host = host
+        host = urlsplit(url).netloc or "local-file"
+        if config.request_delay > 0 and host in last_request_by_host:
+            remaining = config.request_delay - (time.monotonic() - last_request_by_host[host])
+            if remaining > 0:
+                time.sleep(remaining)
+        last_request_by_host[host] = time.monotonic()
+        append_event(config.run_dir, "fetch_start", {"url": url, "frontier_id": row["id"], "processed": processed, "target": target_sources})
         result = fetch_url(url, robots=robots, check_robots=config.check_robots)
         db.insert_fetch(
             conn,
@@ -202,24 +377,48 @@ def crawl_loop(conn, config: RunConfig) -> None:
         )
         if not result.robots_allowed:
             db.set_frontier_status(conn, row["id"], "skipped", robots_allowed=False, error=result.error)
+            append_event(config.run_dir, "fetch_skip", {"url": url, "reason": result.error or "robots"})
             continue
         if result.error and not result.body:
             if row["retry_count"] < 2:
                 db.increment_retry(conn, row["id"], result.error)
+                append_event(config.run_dir, "fetch_retry", {"url": url, "error": result.error, "retry_count": row["retry_count"] + 1})
             else:
                 db.set_frontier_status(conn, row["id"], "failed", http_status=result.status_code, error=result.error)
+                append_event(config.run_dir, "fetch_failed", {"url": url, "error": result.error})
             continue
         if result.status_code and result.status_code >= 400 and not result.body:
             db.set_frontier_status(conn, row["id"], "failed", http_status=result.status_code, error=result.error)
+            append_event(config.run_dir, "fetch_failed", {"url": url, "status_code": result.status_code, "error": result.error})
             continue
         content_hash = sha256_bytes(result.body)
-        raw_path = save_raw(config.run_dir, content_hash, result.body, result.content_type)
-        if not is_text_like(result.content_type):
-            db.set_frontier_status(conn, row["id"], "skipped", http_status=result.status_code, content_hash=content_hash, error="non-text content")
-            continue
-        page = extract_html(result.body, result.url, result.content_type)
+        raw_path = save_raw(config.run_dir, content_hash, result.body, result.content_type, result.url)
+        conversion_engine = "html-extract"
+        if is_text_like(result.content_type):
+            page = extract_html(result.body, result.url, result.content_type)
+            markdown = text_to_markdown(page.title, result.url, page.text)
+        else:
+            try:
+                converted = convert_local_document(raw_path, source_url=result.url)
+            except Exception as exc:
+                db.set_frontier_status(
+                    conn,
+                    row["id"],
+                    "skipped",
+                    http_status=result.status_code,
+                    content_hash=content_hash,
+                    error=str(exc),
+                )
+                append_event(config.run_dir, "document_conversion_failed", {"url": url, "error": str(exc)})
+                continue
+            from .html_extract import ExtractedPage
+
+            page = ExtractedPage(title=converted.title, text=converted.markdown, links=[])
+            markdown = converted.markdown
+            conversion_engine = converted.engine
         if len(page.text) < 200:
             db.set_frontier_status(conn, row["id"], "skipped", http_status=result.status_code, content_hash=content_hash, error="too little text")
+            append_event(config.run_dir, "fetch_skip", {"url": url, "reason": "too little text"})
             continue
         document_simhash = simhash(page.text)
         duplicate = db.near_duplicate_document(conn, document_simhash)
@@ -232,9 +431,9 @@ def crawl_loop(conn, config: RunConfig) -> None:
                 content_hash=content_hash,
                 error=f"near duplicate of {duplicate['url']}",
             )
+            append_event(config.run_dir, "fetch_skip", {"url": url, "reason": f"near duplicate of {duplicate['url']}"})
             continue
-        markdown = text_to_markdown(page.title, result.url, page.text)
-        markdown_path = save_markdown(config.run_dir, content_hash, markdown)
+        markdown_path = save_markdown(config.run_dir, content_hash, markdown if markdown.startswith("#") else text_to_markdown(page.title, result.url, markdown))
         document_id = db.insert_document(
             conn,
             url_id=row["id"],
@@ -244,10 +443,11 @@ def crawl_loop(conn, config: RunConfig) -> None:
             raw_path=str(raw_path.relative_to(config.run_dir)),
             markdown_path=str(markdown_path.relative_to(config.run_dir)),
             content_hash=sha256_text(page.text),
-            metadata={"content_type": result.content_type, "source_frontier_id": row["id"]},
+            metadata={"content_type": result.content_type, "source_frontier_id": row["id"], "conversion_engine": conversion_engine},
         )
         if document_id is None:
             db.set_frontier_status(conn, row["id"], "skipped", http_status=result.status_code, content_hash=content_hash, error="duplicate content")
+            append_event(config.run_dir, "fetch_skip", {"url": url, "reason": "duplicate content"})
             continue
         with conn:
             db.insert_document_fingerprint(conn, document_id, document_simhash)
@@ -280,6 +480,8 @@ def crawl_loop(conn, config: RunConfig) -> None:
                     )
         db.set_frontier_status(conn, row["id"], "fetched", http_status=result.status_code, content_hash=content_hash)
         processed += 1
+        if processed % 25 == 0 or processed >= target_sources:
+            append_event(config.run_dir, "progress", {"fetched": processed, "target": target_sources, "counts": db.counts(conn)})
     if exhausted_before_minimum:
         db.update_run_status(conn, "frontier_exhausted_before_min_sources")
     else:
@@ -298,6 +500,7 @@ def extract_claims_for_run(conn, config: RunConfig, client: LLMClient | None) ->
         min_score=config.claim_score_threshold,
     )
     inserted = 0
+    followup_queries: list[str] = []
     with conn:
         for row in rows:
             cards = extract_finding_cards(
@@ -311,6 +514,7 @@ def extract_claims_for_run(conn, config: RunConfig, client: LLMClient | None) ->
                 client,
             )
             for card in cards:
+                before_claims = db.counts(conn)["claims"]
                 db.insert_claim(
                     conn,
                     chunk_id=int(row["id"]),
@@ -323,10 +527,41 @@ def extract_claims_for_run(conn, config: RunConfig, client: LLMClient | None) ->
                     related_symbols=card["related_symbols"],
                     followup_queries=card["followup_queries"],
                 )
-                inserted += 1
+                if db.counts(conn)["claims"] > before_claims:
+                    inserted += 1
+                    followup_queries.extend(str(query) for query in card["followup_queries"])
                 if db.counts(conn)["claims"] >= config.claim_limit:
+                    enqueue_followup_queries(conn, config, followup_queries)
                     return inserted
+    enqueue_followup_queries(conn, config, followup_queries)
     return inserted
+
+
+def enqueue_followup_queries(conn, config: RunConfig, queries: list[str]) -> int:
+    if not queries or not config.searxng_url:
+        return 0
+    rows = []
+    for query in connector_queries(False, queries, {}):
+        try:
+            results = searxng_search(config.searxng_url, query, limit=10)
+        except Exception as exc:
+            append_event(config.run_dir, "connector_error", {"connector": "claim-followup", "query": query, "error": str(exc)})
+            continue
+        for item in results:
+            rows.append(
+                {
+                    "url": item["url"],
+                    "parent_url": None,
+                    "discovery_query": query,
+                    "source_type": "claim-followup",
+                    "depth": 0,
+                    "priority_score": score_url(item["url"], config.goal, item.get("title", "")) + 1.0,
+                }
+            )
+    added = db.add_many_frontier(conn, rows)
+    if added:
+        append_event(config.run_dir, "followup_frontier_seeded", {"discovered": len(rows), "added": added})
+    return added
 
 
 def write_metrics(conn, run_dir: Path, config: RunConfig) -> None:
@@ -359,8 +594,8 @@ def is_text_like(content_type: str | None) -> bool:
     return any(value in lower for value in ("text/html", "application/xhtml", "text/plain", "text/markdown", "application/xml", "text/xml"))
 
 
-def save_raw(run_dir: Path, content_hash: str, body: bytes, content_type: str | None) -> Path:
-    suffix = ".html" if is_text_like(content_type) else ".bin"
+def save_raw(run_dir: Path, content_hash: str, body: bytes, content_type: str | None, url: str) -> Path:
+    suffix = ".html" if is_text_like(content_type) else suffix_for_document(url, content_type)
     path = run_dir / "raw" / safe_filename(content_hash, suffix)
     if not path.exists():
         path.write_bytes(body)
@@ -372,6 +607,12 @@ def save_markdown(run_dir: Path, content_hash: str, markdown: str) -> Path:
     if not path.exists():
         path.write_text(markdown, encoding="utf-8")
     return path
+
+
+def append_event(run_dir: Path, kind: str, payload: dict[str, Any]) -> None:
+    event = {"created_at": utc_now(), "kind": kind, **payload}
+    with (run_dir / "events.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event, sort_keys=True) + "\n")
 
 
 def status(run_dir: Path) -> dict[str, Any]:
@@ -413,9 +654,24 @@ def generate_report(run_dir: Path, client: LLMClient | None) -> Path:
     return path
 
 
+def retrieve_chunks(run_dir: Path, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    conn = db.connect(run_dir / "research.sqlite")
+    rows = db.hybrid_search_chunks(conn, query, sparse_hash_vector(query), limit=limit)
+    return [
+        {
+            "chunk_id": int(row["id"]),
+            "title": row["title"] or row["url"],
+            "url": row["url"],
+            "novelty_score": float(row["novelty_score"]),
+            "content": row["content"],
+        }
+        for row in rows
+    ]
+
+
 def export_bundle(run_dir: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ["research.sqlite", "report.md", "plan.json", "metrics.json", "run_config.json"]:
+    for name in ["research.sqlite", "report.md", "plan.json", "metrics.json", "run_config.json", "events.jsonl"]:
         src = run_dir / name
         if src.exists():
             shutil.copy2(src, out_dir / name)
@@ -429,8 +685,38 @@ def export_bundle(run_dir: Path, out_dir: Path) -> Path:
     manifest = {
         "created_at": utc_now(),
         "source_run": str(run_dir),
-        "files": ["research.sqlite", "report.md", "plan.json", "metrics.json", "run_config.json", "raw/", "markdown/"],
+        "files": ["research.sqlite", "report.md", "plan.json", "metrics.json", "run_config.json", "events.jsonl", "raw/", "markdown/"],
         "retrieval": "SQLite FTS5 plus local sparse hash vectors fused with reciprocal rank fusion",
     }
     write_json(out_dir / "manifest.json", manifest)
+    write_airgap_readme(out_dir)
     return out_dir
+
+
+def write_airgap_readme(out_dir: Path) -> None:
+    readme = """# deepdig airgap bundle
+
+This bundle contains the report, preserved source markdown, raw source files, and `research.sqlite`.
+
+## Retrieve evidence
+
+From a machine with `deepdig` installed:
+
+```bash
+deepdig retrieve --run . --query "implementation detail to investigate" --limit 10
+```
+
+The retrieval command uses only local SQLite FTS5 and local sparse hash vectors stored in `research.sqlite`.
+
+## Use with an airgapped coding model
+
+Give the local model:
+
+1. `report.md` as the synthesis.
+2. `metrics.json` to understand crawl depth and whether the minimum source target was met.
+3. Retrieved chunks from `deepdig retrieve` for task-specific evidence.
+4. Relevant files from `markdown/` when the model needs full-source context.
+
+The raw source files are preserved in `raw/` for audit or re-conversion.
+"""
+    (out_dir / "AIRGAP_USAGE.md").write_text(readme, encoding="utf-8")

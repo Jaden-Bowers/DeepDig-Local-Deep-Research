@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .config import list_from_config, load_config, value_from_args_or_config
 from .llm import LLMClient, LLMConfig
-from .research import RunConfig, create_run_dir, export_bundle, generate_report, resume_run, start_run, status
+from .research import RunConfig, create_run_dir, export_bundle, generate_report, retrieve_chunks, resume_run, start_run, status
 
 
 DEFAULT_LLM_BASE_URLS = ("http://localhost:1234", "http://192.168.1.36:1234")
@@ -28,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
             return command_report(args)
         if args.command == "export":
             return command_export(args)
+        if args.command == "retrieve":
+            return command_retrieve(args)
         if args.command == "doctor":
             return command_doctor(args)
     except KeyboardInterrupt:
@@ -52,8 +54,23 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--min-sources", type=int)
     run.add_argument("--max-depth", type=int)
     run.add_argument("--seed-url", action="append", default=[])
+    run.add_argument("--local-document", action="append", default=[])
     run.add_argument("--sitemap-url", action="append", default=[])
     run.add_argument("--searxng-url", default=os.getenv("DEEPDIG_SEARXNG_URL"))
+    run.add_argument("--arxiv", action="store_true", help="Seed arXiv from LLM-planned queries")
+    run.add_argument("--arxiv-query", action="append", default=[])
+    run.add_argument("--arxiv-max-results", type=int)
+    run.add_argument("--github", action="store_true", help="Seed GitHub issue search from LLM-planned queries")
+    run.add_argument("--github-query", action="append", default=[])
+    run.add_argument("--github-max-results", type=int)
+    run.add_argument("--openalex", action="store_true", help="Seed OpenAlex works from LLM-planned queries")
+    run.add_argument("--openalex-query", action="append", default=[])
+    run.add_argument("--openalex-max-results", type=int)
+    run.add_argument("--stackexchange", action="store_true", help="Seed Stack Exchange from LLM-planned queries")
+    run.add_argument("--stackexchange-query", action="append", default=[])
+    run.add_argument("--stackexchange-site", default=None)
+    run.add_argument("--stackexchange-max-results", type=int)
+    run.add_argument("--mailing-list-query", action="append", default=[])
     add_llm_args(run)
     run.add_argument("--no-robots", action="store_true")
     run.add_argument("--request-delay", type=float)
@@ -75,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
     export = sub.add_parser("export", help="Export an airgap bundle")
     export.add_argument("--run", required=True)
     export.add_argument("--out", required=True)
+
+    retrieve = sub.add_parser("retrieve", help="Retrieve chunks from a run or exported bundle")
+    retrieve.add_argument("--run", required=True)
+    retrieve.add_argument("--query", required=True)
+    retrieve.add_argument("--limit", type=int, default=10)
 
     doctor = sub.add_parser("doctor", help="Check local model endpoint")
     add_llm_args(doctor)
@@ -98,6 +120,7 @@ def command_run(args: argparse.Namespace) -> int:
     file_config = load_config(args.config)
     run_dir = create_run_dir(args.goal, args.out)
     seed_urls = list_from_config(file_config, "seed_urls") + args.seed_url
+    local_documents = list_from_config(file_config, "local_documents") + args.local_document
     sitemap_urls = list_from_config(file_config, "sitemap_urls") + args.sitemap_url
     max_urls = int(value_from_args_or_config(args.max_urls, file_config, "max_urls", 1000))
     min_sources = int(value_from_args_or_config(args.min_sources, file_config, "min_sources", 1000))
@@ -108,8 +131,23 @@ def command_run(args: argparse.Namespace) -> int:
         min_sources=min_sources,
         max_depth=int(value_from_args_or_config(args.max_depth, file_config, "max_depth", 2)),
         seed_urls=seed_urls,
+        local_documents=local_documents,
         sitemap_urls=sitemap_urls,
         searxng_url=value_from_args_or_config(args.searxng_url, file_config, "searxng_url"),
+        arxiv_enabled=bool(args.arxiv or file_config.get("arxiv_enabled", False)),
+        arxiv_queries=list_from_config(file_config, "arxiv_queries") + args.arxiv_query,
+        arxiv_max_results=int(value_from_args_or_config(args.arxiv_max_results, file_config, "arxiv_max_results", 50)),
+        github_enabled=bool(args.github or file_config.get("github_enabled", False)),
+        github_queries=list_from_config(file_config, "github_queries") + args.github_query,
+        github_max_results=int(value_from_args_or_config(args.github_max_results, file_config, "github_max_results", 30)),
+        openalex_enabled=bool(args.openalex or file_config.get("openalex_enabled", False)),
+        openalex_queries=list_from_config(file_config, "openalex_queries") + args.openalex_query,
+        openalex_max_results=int(value_from_args_or_config(args.openalex_max_results, file_config, "openalex_max_results", 25)),
+        stackexchange_enabled=bool(args.stackexchange or file_config.get("stackexchange_enabled", False)),
+        stackexchange_queries=list_from_config(file_config, "stackexchange_queries") + args.stackexchange_query,
+        stackexchange_site=str(value_from_args_or_config(args.stackexchange_site, file_config, "stackexchange_site", "stackoverflow")),
+        stackexchange_max_results=int(value_from_args_or_config(args.stackexchange_max_results, file_config, "stackexchange_max_results", 30)),
+        mailing_list_queries=list_from_config(file_config, "mailing_list_queries") + args.mailing_list_query,
         llm_base_url=None if args.disable_llm else resolve_llm_base_url(args.llm_base_url),
         llm_model=args.llm_model,
         disable_llm=args.disable_llm,
@@ -152,6 +190,12 @@ def command_report(args: argparse.Namespace) -> int:
 def command_export(args: argparse.Namespace) -> int:
     path = export_bundle(Path(args.run), Path(args.out))
     print(str(path))
+    return 0
+
+
+def command_retrieve(args: argparse.Namespace) -> int:
+    rows = retrieve_chunks(Path(args.run), args.query, limit=args.limit)
+    print(json.dumps(rows, indent=2))
     return 0
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
@@ -409,7 +410,7 @@ def counts(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def search_chunks(conn: sqlite3.Connection, query: str, limit: int = 24) -> list[sqlite3.Row]:
-    safe_query = " OR ".join(token for token in query.replace('"', " ").split() if len(token) >= 3)
+    safe_query = " OR ".join(token for token in re.findall(r"[A-Za-z0-9_]{3,}", query))
     if safe_query:
         rows = conn.execute(
             """
@@ -464,6 +465,17 @@ def insert_claim(
     related_symbols: list[str],
     followup_queries: list[str],
 ) -> int:
+    existing = conn.execute(
+        """
+        SELECT id FROM claims
+        WHERE lower(trim(claim)) = lower(trim(?))
+          AND source_url = ?
+        LIMIT 1
+        """,
+        (claim, source_url),
+    ).fetchone()
+    if existing is not None:
+        return int(existing["id"])
     cur = conn.execute(
         """
         INSERT INTO claims(

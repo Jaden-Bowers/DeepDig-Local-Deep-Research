@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from mimetypes import guess_type
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -68,7 +69,8 @@ def fetch_url(
             path = Path(url2pathname(parts.path))
             body = path.read_bytes()[:max_bytes]
             elapsed = int((time.perf_counter() - start) * 1000)
-            return FetchResult(url, 200, "text/html", body, elapsed)
+            content_type = guess_type(path.name)[0] or "application/octet-stream"
+            return FetchResult(url, 200, content_type, body, elapsed)
         except OSError as exc:
             elapsed = int((time.perf_counter() - start) * 1000)
             return FetchResult(url, None, None, b"", elapsed, str(exc))
