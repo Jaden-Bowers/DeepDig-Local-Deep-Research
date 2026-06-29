@@ -11,10 +11,11 @@ from urllib.parse import urlsplit
 from . import db
 from .fetch import RobotsCache, fetch_url
 from .html_extract import extract_html, text_to_markdown
-from .llm import LLMClient, plan_queries, synthesize_report
-from .scoring import chunk_text, novelty_score, score_url
+from .llm import LLMClient, extract_finding_cards, plan_queries, synthesize_report
+from .scoring import chunk_text, novelty_score, score_url, simhash, sparse_hash_vector
 from .searxng import search as searxng_search
-from .util import estimate_tokens, safe_filename, sha256_bytes, sha256_text, slugify, utc_now, write_json
+from .sitemap import discover_from_sitemap
+from .util import estimate_tokens, read_json, safe_filename, sha256_bytes, sha256_text, slugify, utc_now, write_json
 
 
 @dataclass(frozen=True)
@@ -22,14 +23,19 @@ class RunConfig:
     goal: str
     run_dir: Path
     max_urls: int
+    min_sources: int
     max_depth: int
     seed_urls: list[str]
+    sitemap_urls: list[str]
     searxng_url: str | None
     llm_base_url: str | None
     llm_model: str | None
     disable_llm: bool
     check_robots: bool
     request_delay: float
+    extract_claims: bool
+    claim_score_threshold: float
+    claim_limit: int
 
 
 def create_run_dir(goal: str, out: str | None) -> Path:
@@ -55,29 +61,41 @@ def open_client(config: RunConfig) -> LLMClient | None:
     return LLMClient(LLMConfig(base_url=base, model=config.llm_model))
 
 
+def run_config_dict(config: RunConfig) -> dict[str, Any]:
+    return {
+        "goal": config.goal,
+        "max_urls": config.max_urls,
+        "min_sources": config.min_sources,
+        "effective_source_target": max(config.max_urls, config.min_sources),
+        "max_depth": config.max_depth,
+        "seed_urls": config.seed_urls,
+        "sitemap_urls": config.sitemap_urls,
+        "searxng_url": config.searxng_url,
+        "llm_base_url": config.llm_base_url,
+        "llm_model": config.llm_model,
+        "disable_llm": config.disable_llm,
+        "check_robots": config.check_robots,
+        "request_delay": config.request_delay,
+        "extract_claims": config.extract_claims,
+        "claim_score_threshold": config.claim_score_threshold,
+        "claim_limit": config.claim_limit,
+    }
+
+
 def start_run(config: RunConfig) -> dict[str, Any]:
     conn = db.connect(config.run_dir / "research.sqlite")
-    db.initialize(
-        conn,
-        config.goal,
-        {
-            "max_urls": config.max_urls,
-            "max_depth": config.max_depth,
-            "seed_urls": config.seed_urls,
-            "searxng_url": config.searxng_url,
-            "llm_base_url": config.llm_base_url,
-            "llm_model": config.llm_model,
-            "check_robots": config.check_robots,
-            "request_delay": config.request_delay,
-        },
-    )
+    effective_config = run_config_dict(config)
+    db.initialize(conn, config.goal, effective_config)
+    write_json(config.run_dir / "run_config.json", effective_config)
     client = open_client(config)
     plan = plan_queries(config.goal, client)
     write_json(config.run_dir / "plan.json", plan)
     seed_frontier(conn, config, plan)
     crawl_loop(conn, config)
+    claim_count = extract_claims_for_run(conn, config, client)
+    write_metrics(conn, config.run_dir, config)
     report_path = generate_report(config.run_dir, client)
-    return {"run_dir": str(config.run_dir), "report": str(report_path), "counts": db.counts(conn)}
+    return {"run_dir": str(config.run_dir), "report": str(report_path), "claims_extracted": claim_count, "counts": db.counts(conn)}
 
 
 def resume_run(run_dir: Path, *, llm_base_url: str | None, llm_model: str | None, disable_llm: bool) -> dict[str, Any]:
@@ -88,20 +106,27 @@ def resume_run(run_dir: Path, *, llm_base_url: str | None, llm_model: str | None
         goal=run["goal"],
         run_dir=run_dir,
         max_urls=int(stored.get("max_urls", 100)),
+        min_sources=int(stored.get("min_sources", 0)),
         max_depth=int(stored.get("max_depth", 2)),
         seed_urls=list(stored.get("seed_urls", [])),
+        sitemap_urls=list(stored.get("sitemap_urls", [])),
         searxng_url=stored.get("searxng_url"),
         llm_base_url=llm_base_url or stored.get("llm_base_url"),
         llm_model=llm_model or stored.get("llm_model"),
         disable_llm=disable_llm,
         check_robots=bool(stored.get("check_robots", True)),
         request_delay=float(stored.get("request_delay", 1.0)),
+        extract_claims=bool(stored.get("extract_claims", True)),
+        claim_score_threshold=float(stored.get("claim_score_threshold", 8.0)),
+        claim_limit=int(stored.get("claim_limit", 24)),
     )
     client = open_client(config)
     db.update_run_status(conn, "running")
     crawl_loop(conn, config)
+    claim_count = extract_claims_for_run(conn, config, client)
+    write_metrics(conn, run_dir, config)
     report_path = generate_report(run_dir, client)
-    return {"run_dir": str(run_dir), "report": str(report_path), "counts": db.counts(conn)}
+    return {"run_dir": str(run_dir), "report": str(report_path), "claims_extracted": claim_count, "counts": db.counts(conn)}
 
 
 def seed_frontier(conn, config: RunConfig, plan: dict[str, Any]) -> None:
@@ -134,16 +159,31 @@ def seed_frontier(conn, config: RunConfig, plan: dict[str, Any]) -> None:
                         "priority_score": score_url(item["url"], config.goal, item.get("title", "")),
                     }
                 )
+    for sitemap_url in config.sitemap_urls:
+        for item in discover_from_sitemap(sitemap_url, limit=500):
+            rows.append(
+                {
+                    "url": item.url,
+                    "parent_url": None,
+                    "discovery_query": item.source,
+                    "source_type": "sitemap",
+                    "depth": 0,
+                    "priority_score": score_url(item.url, config.goal),
+                }
+            )
     db.add_many_frontier(conn, rows)
 
 
 def crawl_loop(conn, config: RunConfig) -> None:
     robots = RobotsCache()
     processed = db.counts(conn)["frontier_fetched"]
+    target_sources = max(config.max_urls, config.min_sources)
     last_host = None
-    while processed < config.max_urls:
+    exhausted_before_minimum = False
+    while processed < target_sources:
         row = db.next_pending(conn)
         if row is None:
+            exhausted_before_minimum = processed < config.min_sources
             break
         url = row["url"]
         host = urlsplit(url).netloc
@@ -181,6 +221,18 @@ def crawl_loop(conn, config: RunConfig) -> None:
         if len(page.text) < 200:
             db.set_frontier_status(conn, row["id"], "skipped", http_status=result.status_code, content_hash=content_hash, error="too little text")
             continue
+        document_simhash = simhash(page.text)
+        duplicate = db.near_duplicate_document(conn, document_simhash)
+        if duplicate is not None:
+            db.set_frontier_status(
+                conn,
+                row["id"],
+                "skipped",
+                http_status=result.status_code,
+                content_hash=content_hash,
+                error=f"near duplicate of {duplicate['url']}",
+            )
+            continue
         markdown = text_to_markdown(page.title, result.url, page.text)
         markdown_path = save_markdown(config.run_dir, content_hash, markdown)
         document_id = db.insert_document(
@@ -198,9 +250,10 @@ def crawl_loop(conn, config: RunConfig) -> None:
             db.set_frontier_status(conn, row["id"], "skipped", http_status=result.status_code, content_hash=content_hash, error="duplicate content")
             continue
         with conn:
+            db.insert_document_fingerprint(conn, document_id, document_simhash)
             for index, chunk in enumerate(chunk_text(page.text)):
                 score = novelty_score(chunk, config.goal, result.url)
-                db.insert_chunk(
+                chunk_id = db.insert_chunk(
                     conn,
                     document_id=document_id,
                     chunk_index=index,
@@ -211,6 +264,7 @@ def crawl_loop(conn, config: RunConfig) -> None:
                     url=result.url,
                     title=page.title,
                 )
+                db.insert_chunk_vector(conn, chunk_id, sparse_hash_vector(chunk))
             if row["depth"] < config.max_depth:
                 for link in page.links:
                     link_score = score_url(link.url, config.goal, link.text)
@@ -226,7 +280,76 @@ def crawl_loop(conn, config: RunConfig) -> None:
                     )
         db.set_frontier_status(conn, row["id"], "fetched", http_status=result.status_code, content_hash=content_hash)
         processed += 1
-    db.update_run_status(conn, "completed" if db.next_pending(conn) is None or processed >= config.max_urls else "paused")
+    if exhausted_before_minimum:
+        db.update_run_status(conn, "frontier_exhausted_before_min_sources")
+    else:
+        db.update_run_status(conn, "completed" if db.next_pending(conn) is None or processed >= target_sources else "paused")
+
+
+def extract_claims_for_run(conn, config: RunConfig, client: LLMClient | None) -> int:
+    if not config.extract_claims or client is None:
+        return 0
+    existing = db.counts(conn)["claims"]
+    if existing >= config.claim_limit:
+        return 0
+    rows = db.top_novel_chunks(
+        conn,
+        limit=max(config.claim_limit - existing, 0),
+        min_score=config.claim_score_threshold,
+    )
+    inserted = 0
+    with conn:
+        for row in rows:
+            cards = extract_finding_cards(
+                config.goal,
+                {
+                    "content": row["content"],
+                    "url": row["url"],
+                    "title": row["title"] or row["url"],
+                    "novelty_score": str(row["novelty_score"]),
+                },
+                client,
+            )
+            for card in cards:
+                db.insert_claim(
+                    conn,
+                    chunk_id=int(row["id"]),
+                    claim=card["claim"],
+                    why_it_matters=card["why_it_matters"],
+                    applicability=card["applicability"],
+                    source_url=row["url"],
+                    evidence_span=card["evidence_span"],
+                    risk=card["risk"],
+                    related_symbols=card["related_symbols"],
+                    followup_queries=card["followup_queries"],
+                )
+                inserted += 1
+                if db.counts(conn)["claims"] >= config.claim_limit:
+                    return inserted
+    return inserted
+
+
+def write_metrics(conn, run_dir: Path, config: RunConfig) -> None:
+    current = db.counts(conn)
+    fetched = current["frontier_fetched"]
+    useful_chunks = int(
+        conn.execute("SELECT COUNT(*) FROM chunks WHERE novelty_score >= ?", (config.claim_score_threshold,)).fetchone()[0]
+    )
+    metrics = {
+        "created_at": utc_now(),
+        "max_urls": config.max_urls,
+        "min_sources": config.min_sources,
+        "effective_source_target": max(config.max_urls, config.min_sources),
+        "fetched_sources": fetched,
+        "minimum_met": fetched >= config.min_sources,
+        "useful_chunks": useful_chunks,
+        "useful_chunks_per_100_sources": round((useful_chunks / fetched) * 100, 3) if fetched else 0,
+        "frontier_pending": current["frontier_pending"],
+        "frontier_failed": current["frontier_failed"],
+        "frontier_skipped": current["frontier_skipped"],
+        "claims": current["claims"],
+    }
+    write_json(run_dir / "metrics.json", metrics)
 
 
 def is_text_like(content_type: str | None) -> bool:
@@ -254,6 +377,7 @@ def save_markdown(run_dir: Path, content_hash: str, markdown: str) -> Path:
 def status(run_dir: Path) -> dict[str, Any]:
     conn = db.connect(run_dir / "research.sqlite")
     run = db.get_run(conn)
+    metrics = read_json(run_dir / "metrics.json", default={})
     return {
         "run_dir": str(run_dir),
         "goal": run["goal"],
@@ -261,13 +385,14 @@ def status(run_dir: Path) -> dict[str, Any]:
         "created_at": run["created_at"],
         "updated_at": run["updated_at"],
         "counts": db.counts(conn),
+        "metrics": metrics,
     }
 
 
 def generate_report(run_dir: Path, client: LLMClient | None) -> Path:
     conn = db.connect(run_dir / "research.sqlite")
     run = db.get_run(conn)
-    rows = db.search_chunks(conn, run["goal"], limit=24)
+    rows = db.hybrid_search_chunks(conn, run["goal"], sparse_hash_vector(run["goal"]), limit=24)
     chunks = [
         {
             "content": row["content"],
@@ -290,7 +415,7 @@ def generate_report(run_dir: Path, client: LLMClient | None) -> Path:
 
 def export_bundle(run_dir: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ["research.sqlite", "report.md", "plan.json"]:
+    for name in ["research.sqlite", "report.md", "plan.json", "metrics.json", "run_config.json"]:
         src = run_dir / name
         if src.exists():
             shutil.copy2(src, out_dir / name)
@@ -304,8 +429,8 @@ def export_bundle(run_dir: Path, out_dir: Path) -> Path:
     manifest = {
         "created_at": utc_now(),
         "source_run": str(run_dir),
-        "files": ["research.sqlite", "report.md", "plan.json", "raw/", "markdown/"],
-        "retrieval": "SQLite FTS5 over chunks; vector search not enabled in this baseline",
+        "files": ["research.sqlite", "report.md", "plan.json", "metrics.json", "run_config.json", "raw/", "markdown/"],
+        "retrieval": "SQLite FTS5 plus local sparse hash vectors fused with reciprocal rank fusion",
     }
     write_json(out_dir / "manifest.json", manifest)
     return out_dir

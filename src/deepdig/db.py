@@ -95,6 +95,16 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
 USING fts5(content, url UNINDEXED, title UNINDEXED);
 
+CREATE TABLE IF NOT EXISTS chunk_vectors (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id),
+    vector_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS document_fingerprints (
+    document_id INTEGER PRIMARY KEY REFERENCES documents(id),
+    simhash TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS claims (
     id INTEGER PRIMARY KEY,
     chunk_id INTEGER REFERENCES chunks(id),
@@ -125,6 +135,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
+    conn.executescript(SCHEMA)
     return conn
 
 
@@ -353,8 +364,40 @@ def insert_chunk(
     return chunk_id
 
 
+def insert_chunk_vector(conn: sqlite3.Connection, chunk_id: int, vector: dict[str, float]) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO chunk_vectors(chunk_id, vector_json) VALUES(?, ?)",
+        (chunk_id, json.dumps(vector, sort_keys=True)),
+    )
+
+
+def insert_document_fingerprint(conn: sqlite3.Connection, document_id: int, simhash: int) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO document_fingerprints(document_id, simhash) VALUES(?, ?)",
+        (document_id, str(simhash)),
+    )
+
+
+def near_duplicate_document(conn: sqlite3.Connection, simhash: int, max_distance: int = 6) -> sqlite3.Row | None:
+    rows = conn.execute(
+        """
+        SELECT d.id, d.url, d.title, f.simhash
+        FROM document_fingerprints f
+        JOIN documents d ON d.id = f.document_id
+        """
+    ).fetchall()
+    for row in rows:
+        if hamming_distance(int(row["simhash"]), simhash) <= max_distance:
+            return row
+    return None
+
+
+def hamming_distance(left: int, right: int) -> int:
+    return int(left ^ right).bit_count()
+
+
 def counts(conn: sqlite3.Connection) -> dict[str, int]:
-    names = ["frontier_urls", "fetches", "documents", "links", "chunks", "claims"]
+    names = ["frontier_urls", "fetches", "documents", "links", "chunks", "claims", "chunk_vectors"]
     result = {}
     for name in names:
         result[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
@@ -392,3 +435,106 @@ def search_chunks(conn: sqlite3.Connection, query: str, limit: int = 24) -> list
         """,
         (limit,),
     ).fetchall()
+
+
+def top_novel_chunks(conn: sqlite3.Connection, limit: int = 24, min_score: float = 0.0) -> list[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title
+        FROM chunks c
+        JOIN documents d ON d.id = c.document_id
+        WHERE c.novelty_score >= ?
+        ORDER BY c.novelty_score DESC, c.id ASC
+        LIMIT ?
+        """,
+        (min_score, limit),
+    ).fetchall()
+
+
+def insert_claim(
+    conn: sqlite3.Connection,
+    *,
+    chunk_id: int | None,
+    claim: str,
+    why_it_matters: str,
+    applicability: str,
+    source_url: str,
+    evidence_span: str,
+    risk: str,
+    related_symbols: list[str],
+    followup_queries: list[str],
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO claims(
+            chunk_id, claim, why_it_matters, applicability, source_url,
+            evidence_span, risk, related_symbols_json, followup_queries_json, created_at
+        )
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            chunk_id,
+            claim,
+            why_it_matters,
+            applicability,
+            source_url,
+            evidence_span,
+            risk,
+            json.dumps(related_symbols, sort_keys=True),
+            json.dumps(followup_queries, sort_keys=True),
+            utc_now(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def hybrid_search_chunks(conn: sqlite3.Connection, query: str, query_vector: dict[str, float], limit: int = 24) -> list[sqlite3.Row]:
+    candidates: dict[int, float] = {}
+    lexical_rows = search_chunks(conn, query, limit=max(limit * 3, 30))
+    for rank, row in enumerate(lexical_rows, start=1):
+        candidates[int(row["id"])] = candidates.get(int(row["id"]), 0.0) + 1.0 / (60 + rank)
+
+    vector_rows = conn.execute(
+        """
+        SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title, v.vector_json
+        FROM chunk_vectors v
+        JOIN chunks c ON c.id = v.chunk_id
+        JOIN documents d ON d.id = c.document_id
+        """
+    ).fetchall()
+    scored = []
+    for row in vector_rows:
+        score = cosine_similarity(query_vector, json.loads(row["vector_json"]))
+        if score > 0:
+            scored.append((score, row))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    for rank, (_, row) in enumerate(scored[: max(limit * 3, 30)], start=1):
+        candidates[int(row["id"])] = candidates.get(int(row["id"]), 0.0) + 1.0 / (60 + rank)
+
+    if not candidates:
+        return lexical_rows[:limit]
+
+    ordered_ids = [chunk_id for chunk_id, _ in sorted(candidates.items(), key=lambda item: item[1], reverse=True)[:limit]]
+    placeholders = ",".join("?" for _ in ordered_ids)
+    rows = conn.execute(
+        f"""
+        SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title
+        FROM chunks c
+        JOIN documents d ON d.id = c.document_id
+        WHERE c.id IN ({placeholders})
+        """,
+        ordered_ids,
+    ).fetchall()
+    by_id = {int(row["id"]): row for row in rows}
+    return [by_id[chunk_id] for chunk_id in ordered_ids if chunk_id in by_id]
+
+
+def cosine_similarity(left: dict[str, float], right: dict[str, float]) -> float:
+    if not left or not right:
+        return 0.0
+    dot = sum(value * right.get(key, 0.0) for key, value in left.items())
+    left_norm = sum(value * value for value in left.values()) ** 0.5
+    right_norm = sum(value * value for value in right.values()) ** 0.5
+    if not left_norm or not right_norm:
+        return 0.0
+    return dot / (left_norm * right_norm)

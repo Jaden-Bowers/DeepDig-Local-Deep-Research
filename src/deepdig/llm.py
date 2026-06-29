@@ -168,3 +168,61 @@ def synthesize_report(goal: str, chunks: list[dict[str, str]], client: LLMClient
         max_tokens=8192,
         temperature=0.2,
     )
+
+
+def extract_finding_cards(goal: str, chunk: dict[str, str], client: LLMClient | None) -> list[dict[str, Any]]:
+    if client is None:
+        return []
+    prompt = (
+        "Extract up to 3 finding cards from this evidence chunk. "
+        "Only preserve obscure, high-value, source-backed implementation facts, edge cases, workarounds, niche tools, old forum discoveries, or research-paper ideas. "
+        "Discard generic best practices. "
+        "Return only JSON with key findings. findings must be a list of objects with keys: "
+        "claim, why_it_matters, applicability, evidence_span, risk, related_symbols, followup_queries."
+    )
+    content = chunk["content"][:6000]
+    try:
+        text = client.chat(
+            [
+                {"role": "system", "content": "You extract compact, source-grounded technical findings. Return valid JSON only."},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Goal:\n{goal}\n\nSource URL:\n{chunk['url']}\n\n{prompt}\n\nEvidence chunk:\n{content}"
+                    ),
+                },
+            ],
+            max_tokens=4096,
+            temperature=0.1,
+        )
+        data = extract_json_object(text)
+    except Exception:
+        return []
+    findings = data.get("findings", [])
+    if not isinstance(findings, list):
+        return []
+    clean: list[dict[str, Any]] = []
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        claim = str(item.get("claim") or "").strip()
+        if not claim:
+            continue
+        clean.append(
+            {
+                "claim": claim,
+                "why_it_matters": str(item.get("why_it_matters") or "").strip(),
+                "applicability": str(item.get("applicability") or "").strip(),
+                "evidence_span": str(item.get("evidence_span") or "").strip(),
+                "risk": str(item.get("risk") or "").strip(),
+                "related_symbols": ensure_string_list(item.get("related_symbols")),
+                "followup_queries": ensure_string_list(item.get("followup_queries")),
+            }
+        )
+    return clean
+
+
+def ensure_string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
