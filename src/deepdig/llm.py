@@ -76,7 +76,7 @@ def normalize_base_url(base_url: str) -> str:
     return f"{value}/v1"
 
 
-def extract_json_object(text: str) -> dict[str, Any]:
+def extract_json_object(text: str) -> Any:
     stripped = text.strip()
     if stripped.startswith("```"):
         stripped = stripped.strip("`")
@@ -112,7 +112,7 @@ def plan_queries(goal: str, client: LLMClient | None) -> dict[str, Any]:
             temperature=0.3,
         )
         data = extract_json_object(text)
-        if isinstance(data.get("queries"), list) and data["queries"]:
+        if isinstance(data, dict) and isinstance(data.get("queries"), list) and data["queries"]:
             return data
     except Exception:
         return fallback
@@ -198,7 +198,7 @@ def extract_finding_cards(goal: str, chunk: dict[str, str], client: LLMClient | 
         data = extract_json_object(text)
     except Exception:
         return []
-    findings = data.get("findings", [])
+    findings = data if isinstance(data, list) else data.get("findings", []) if isinstance(data, dict) else []
     if not isinstance(findings, list):
         return []
     clean: list[dict[str, Any]] = []
