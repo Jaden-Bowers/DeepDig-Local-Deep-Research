@@ -4,9 +4,11 @@ import time
 from dataclasses import dataclass
 from mimetypes import guess_type
 from pathlib import Path
+import re
 import ssl
+import unicodedata
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from urllib.request import url2pathname
 from urllib.robotparser import RobotFileParser
@@ -59,6 +61,7 @@ def fetch_url(
     robots: RobotsCache | None = None,
     check_robots: bool = True,
 ) -> FetchResult:
+    url = clean_request_url(url)
     start = time.perf_counter()
     if check_robots and robots is not None and not robots.allowed(url):
         elapsed = int((time.perf_counter() - start) * 1000)
@@ -94,7 +97,7 @@ def fetch_url(
         body = exc.read(100_000) if exc.fp else b""
         elapsed = int((time.perf_counter() - start) * 1000)
         return FetchResult(url, exc.code, exc.headers.get("content-type") if exc.headers else None, body, elapsed, str(exc))
-    except (URLError, TimeoutError, OSError) as exc:
+    except (URLError, TimeoutError, OSError, UnicodeError) as exc:
         elapsed = int((time.perf_counter() - start) * 1000)
         return FetchResult(url, None, None, b"", elapsed, str(exc))
 
@@ -105,3 +108,14 @@ def ssl_context() -> ssl.SSLContext | None:
     except Exception:
         return None
     return ssl.create_default_context(cafile=certifi.where())
+
+
+def clean_request_url(url: str) -> str:
+    url = re.sub(r"%e2%80%8b", "", url.strip(), flags=re.IGNORECASE)
+    parts = urlsplit(strip_invisible(url))
+    netloc = strip_invisible(unquote(parts.netloc))
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def strip_invisible(value: str) -> str:
+    return "".join(char for char in value if unicodedata.category(char) != "Cf")
