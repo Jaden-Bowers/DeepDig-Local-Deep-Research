@@ -63,6 +63,10 @@ def fetch_url(
 ) -> FetchResult:
     url = clean_request_url(url)
     start = time.perf_counter()
+    invalid_reason = invalid_url_reason(url)
+    if invalid_reason:
+        elapsed = int((time.perf_counter() - start) * 1000)
+        return FetchResult(url, None, None, b"", elapsed, invalid_reason)
     if check_robots and robots is not None and not robots.allowed(url):
         elapsed = int((time.perf_counter() - start) * 1000)
         return FetchResult(url, None, None, b"", elapsed, "blocked by robots.txt", False)
@@ -79,8 +83,8 @@ def fetch_url(
             elapsed = int((time.perf_counter() - start) * 1000)
             return FetchResult(url, None, None, b"", elapsed, str(exc))
 
-    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.3"})
     try:
+        request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.3"})
         with urlopen(request, timeout=timeout, context=ssl_context()) as response:
             body = response.read(max_bytes + 1)
             if len(body) > max_bytes:
@@ -97,7 +101,7 @@ def fetch_url(
         body = exc.read(100_000) if exc.fp else b""
         elapsed = int((time.perf_counter() - start) * 1000)
         return FetchResult(url, exc.code, exc.headers.get("content-type") if exc.headers else None, body, elapsed, str(exc))
-    except (URLError, TimeoutError, OSError, UnicodeError) as exc:
+    except (URLError, TimeoutError, OSError, UnicodeError, ValueError) as exc:
         elapsed = int((time.perf_counter() - start) * 1000)
         return FetchResult(url, None, None, b"", elapsed, str(exc))
 
@@ -119,3 +123,14 @@ def clean_request_url(url: str) -> str:
 
 def strip_invisible(value: str) -> str:
     return "".join(char for char in value if unicodedata.category(char) != "Cf")
+
+
+def invalid_url_reason(url: str) -> str | None:
+    if "{{" in url or "}}" in url:
+        return "templated URL"
+    parts = urlsplit(url)
+    if " " in parts.netloc or " " in parts.path:
+        return "URL contains spaces in host or path"
+    if any(ord(char) < 32 for char in parts.netloc + parts.path):
+        return "URL contains control characters"
+    return None
