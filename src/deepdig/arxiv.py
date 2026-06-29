@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ssl
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
@@ -31,7 +32,7 @@ def search_arxiv(query: str, *, max_results: int = 50) -> list[ArxivResult]:
         }
     )
     request = Request(f"{API_URL}?{params}", headers={"User-Agent": USER_AGENT})
-    with urlopen(request, timeout=30) as response:
+    with urlopen(request, timeout=30, context=ssl_context()) as response:
         root = ElementTree.fromstring(response.read())
     results: list[ArxivResult] = []
     for entry in root.findall(f"{ATOM}entry"):
@@ -50,3 +51,11 @@ def search_arxiv(query: str, *, max_results: int = 50) -> list[ArxivResult]:
 
 def clean_text(value: str) -> str:
     return " ".join(value.split())
+
+
+def ssl_context() -> ssl.SSLContext | None:
+    try:
+        import certifi
+    except Exception:
+        return None
+    return ssl.create_default_context(cafile=certifi.where())
