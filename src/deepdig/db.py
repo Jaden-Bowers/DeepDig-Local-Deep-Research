@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import urlsplit
+
+from .util import canonicalize_url, utc_now
+
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    goal TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    config_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS frontier_urls (
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    canonical_url TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    parent_url TEXT,
+    discovery_query TEXT,
+    source_type TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    priority_score REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    http_status INTEGER,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT,
+    last_seen TEXT NOT NULL,
+    robots_allowed INTEGER,
+    error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_frontier_status_score
+ON frontier_urls(status, priority_score DESC, id);
+
+CREATE INDEX IF NOT EXISTS idx_frontier_domain
+ON frontier_urls(domain);
+
+CREATE TABLE IF NOT EXISTS fetches (
+    id INTEGER PRIMARY KEY,
+    url_id INTEGER NOT NULL REFERENCES frontier_urls(id),
+    fetched_at TEXT NOT NULL,
+    status_code INTEGER,
+    content_type TEXT,
+    byte_count INTEGER NOT NULL DEFAULT 0,
+    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY,
+    url_id INTEGER NOT NULL REFERENCES frontier_urls(id),
+    url TEXT NOT NULL,
+    title TEXT,
+    content TEXT NOT NULL,
+    raw_path TEXT,
+    markdown_path TEXT,
+    content_hash TEXT NOT NULL UNIQUE,
+    fetched_at TEXT NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS links (
+    id INTEGER PRIMARY KEY,
+    from_url TEXT NOT NULL,
+    to_url TEXT NOT NULL,
+    anchor_text TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    score REAL NOT NULL DEFAULT 0,
+    UNIQUE(from_url, to_url)
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY,
+    document_id INTEGER NOT NULL REFERENCES documents(id),
+    chunk_index INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    token_estimate INTEGER NOT NULL,
+    novelty_score REAL NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL,
+    UNIQUE(document_id, chunk_index)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
+USING fts5(content, url UNINDEXED, title UNINDEXED);
+
+CREATE TABLE IF NOT EXISTS claims (
+    id INTEGER PRIMARY KEY,
+    chunk_id INTEGER REFERENCES chunks(id),
+    claim TEXT NOT NULL,
+    why_it_matters TEXT,
+    applicability TEXT,
+    source_url TEXT NOT NULL,
+    evidence_span TEXT,
+    risk TEXT,
+    related_symbols_json TEXT NOT NULL DEFAULT '[]',
+    followup_queries_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def initialize(conn: sqlite3.Connection, goal: str, config: dict[str, Any]) -> None:
+    conn.executescript(SCHEMA)
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO runs(id, goal, created_at, updated_at, status, config_json)
+        VALUES(1, ?, ?, ?, 'running', ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (goal, now, now, json.dumps(config, sort_keys=True)),
+    )
+    conn.commit()
+
+
+def get_run(conn: sqlite3.Connection) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM runs WHERE id = 1").fetchone()
+    if row is None:
+        raise RuntimeError("research.sqlite is not initialized")
+    return row
+
+
+def update_run_status(conn: sqlite3.Connection, status: str) -> None:
+    conn.execute("UPDATE runs SET status = ?, updated_at = ? WHERE id = 1", (status, utc_now()))
+    conn.commit()
+
+
+def add_frontier_url(
+    conn: sqlite3.Connection,
+    url: str,
+    *,
+    parent_url: str | None,
+    discovery_query: str | None,
+    source_type: str,
+    depth: int,
+    priority_score: float,
+) -> bool:
+    canonical = canonicalize_url(url)
+    domain = urlsplit(canonical).netloc.lower()
+    if not domain and not canonical.startswith("file:"):
+        return False
+    if canonical.startswith("file:"):
+        domain = "local-file"
+    now = utc_now()
+    cur = conn.execute(
+        """
+        INSERT OR IGNORE INTO frontier_urls(
+            url, canonical_url, domain, parent_url, discovery_query, source_type,
+            depth, priority_score, last_seen
+        )
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (canonical, canonical, domain, parent_url, discovery_query, source_type, depth, priority_score, now),
+    )
+    if cur.rowcount == 0:
+        conn.execute(
+            """
+            UPDATE frontier_urls
+            SET last_seen = ?, priority_score = MAX(priority_score, ?)
+            WHERE canonical_url = ?
+            """,
+            (now, priority_score, canonical),
+        )
+        return False
+    return True
+
+
+def add_many_frontier(conn: sqlite3.Connection, rows: Iterable[dict[str, Any]]) -> int:
+    count = 0
+    with conn:
+        for row in rows:
+            if add_frontier_url(conn, **row):
+                count += 1
+    return count
+
+
+def next_pending(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT * FROM frontier_urls
+        WHERE status = 'pending'
+        ORDER BY priority_score DESC, depth ASC, id ASC
+        LIMIT 1
+        """
+    ).fetchone()
+
+
+def set_frontier_status(
+    conn: sqlite3.Connection,
+    url_id: int,
+    status: str,
+    *,
+    http_status: int | None = None,
+    robots_allowed: bool | None = None,
+    error: str | None = None,
+    content_hash: str | None = None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE frontier_urls
+        SET status = ?, http_status = COALESCE(?, http_status),
+            robots_allowed = COALESCE(?, robots_allowed),
+            error = ?, content_hash = COALESCE(?, content_hash),
+            last_seen = ?
+        WHERE id = ?
+        """,
+        (
+            status,
+            http_status,
+            None if robots_allowed is None else int(robots_allowed),
+            error,
+            content_hash,
+            utc_now(),
+            url_id,
+        ),
+    )
+    conn.commit()
+
+
+def increment_retry(conn: sqlite3.Connection, url_id: int, error: str) -> None:
+    conn.execute(
+        """
+        UPDATE frontier_urls
+        SET retry_count = retry_count + 1, error = ?, last_seen = ?
+        WHERE id = ?
+        """,
+        (error, utc_now(), url_id),
+    )
+    conn.commit()
+
+
+def insert_fetch(
+    conn: sqlite3.Connection,
+    *,
+    url_id: int,
+    status_code: int | None,
+    content_type: str | None,
+    byte_count: int,
+    elapsed_ms: int,
+    error: str | None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO fetches(url_id, fetched_at, status_code, content_type, byte_count, elapsed_ms, error)
+        VALUES(?, ?, ?, ?, ?, ?, ?)
+        """,
+        (url_id, utc_now(), status_code, content_type, byte_count, elapsed_ms, error),
+    )
+    conn.commit()
+
+
+def insert_document(
+    conn: sqlite3.Connection,
+    *,
+    url_id: int,
+    url: str,
+    title: str,
+    content: str,
+    raw_path: str | None,
+    markdown_path: str | None,
+    content_hash: str,
+    metadata: dict[str, Any],
+) -> int | None:
+    cur = conn.execute(
+        """
+        INSERT OR IGNORE INTO documents(
+            url_id, url, title, content, raw_path, markdown_path,
+            content_hash, fetched_at, metadata_json
+        )
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            url_id,
+            url,
+            title,
+            content,
+            raw_path,
+            markdown_path,
+            content_hash,
+            utc_now(),
+            json.dumps(metadata, sort_keys=True),
+        ),
+    )
+    conn.commit()
+    if cur.rowcount == 0:
+        return None
+    return int(cur.lastrowid)
+
+
+def insert_link(conn: sqlite3.Connection, from_url: str, to_url: str, anchor_text: str, depth: int, score: float) -> None:
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO links(from_url, to_url, anchor_text, depth, score)
+        VALUES(?, ?, ?, ?, ?)
+        """,
+        (from_url, canonicalize_url(to_url), anchor_text[:500], depth, score),
+    )
+
+
+def insert_chunk(
+    conn: sqlite3.Connection,
+    *,
+    document_id: int,
+    chunk_index: int,
+    content: str,
+    token_estimate: int,
+    novelty_score: float,
+    metadata: dict[str, Any],
+    url: str,
+    title: str,
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO chunks(document_id, chunk_index, content, token_estimate, novelty_score, metadata_json)
+        VALUES(?, ?, ?, ?, ?, ?)
+        """,
+        (document_id, chunk_index, content, token_estimate, novelty_score, json.dumps(metadata, sort_keys=True)),
+    )
+    chunk_id = int(cur.lastrowid)
+    conn.execute(
+        "INSERT INTO chunks_fts(rowid, content, url, title) VALUES(?, ?, ?, ?)",
+        (chunk_id, content, url, title),
+    )
+    return chunk_id
+
+
+def counts(conn: sqlite3.Connection) -> dict[str, int]:
+    names = ["frontier_urls", "fetches", "documents", "links", "chunks", "claims"]
+    result = {}
+    for name in names:
+        result[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
+    for status in ["pending", "fetched", "skipped", "failed"]:
+        result[f"frontier_{status}"] = int(
+            conn.execute("SELECT COUNT(*) FROM frontier_urls WHERE status = ?", (status,)).fetchone()[0]
+        )
+    return result
+
+
+def search_chunks(conn: sqlite3.Connection, query: str, limit: int = 24) -> list[sqlite3.Row]:
+    safe_query = " OR ".join(token for token in query.replace('"', " ").split() if len(token) >= 3)
+    if safe_query:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title
+            FROM chunks_fts f
+            JOIN chunks c ON c.id = f.rowid
+            JOIN documents d ON d.id = c.document_id
+            WHERE chunks_fts MATCH ?
+            ORDER BY bm25(chunks_fts), c.novelty_score DESC
+            LIMIT ?
+            """,
+            (safe_query, limit),
+        ).fetchall()
+        if rows:
+            return rows
+    return conn.execute(
+        """
+        SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title
+        FROM chunks c
+        JOIN documents d ON d.id = c.document_id
+        ORDER BY c.novelty_score DESC, c.id ASC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
