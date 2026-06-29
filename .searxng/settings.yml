@@ -1,0 +1,12 @@
+use_default_settings: true
+
+server:
+  secret_key: "deepdig-local-only-change-me"
+  limiter: false
+  public_instance: false
+  image_proxy: true
+
+search:
+  formats:
+    - html
+    - json
