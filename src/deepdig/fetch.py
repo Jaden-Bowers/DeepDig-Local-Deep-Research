@@ -84,7 +84,13 @@ def fetch_url(
             return FetchResult(url, None, None, b"", elapsed, str(exc))
 
     try:
-        request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.3"})
+        request = Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "text/markdown,text/plain;q=0.95,text/html,application/xhtml+xml;q=0.9,*/*;q=0.3",
+            },
+        )
         with urlopen(request, timeout=timeout, context=ssl_context()) as response:
             body = response.read(max_bytes + 1)
             if len(body) > max_bytes:

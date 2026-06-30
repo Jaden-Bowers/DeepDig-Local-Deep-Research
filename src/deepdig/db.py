@@ -101,6 +101,14 @@ CREATE TABLE IF NOT EXISTS chunk_vectors (
     vector_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS semantic_vectors (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id),
+    model_id TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    body_hash TEXT NOT NULL,
+    vector_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS document_fingerprints (
     document_id INTEGER PRIMARY KEY REFERENCES documents(id),
     simhash TEXT NOT NULL
@@ -215,15 +223,42 @@ def add_many_frontier(conn: sqlite3.Connection, rows: Iterable[dict[str, Any]]) 
     return count
 
 
-def next_pending(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    return conn.execute(
+def next_pending(
+    conn: sqlite3.Connection,
+    *,
+    source_type_limits: dict[str, int] | None = None,
+    domain_limits: dict[str, int] | None = None,
+) -> sqlite3.Row | None:
+    rows = conn.execute(
         """
         SELECT * FROM frontier_urls
         WHERE status = 'pending'
         ORDER BY priority_score DESC, depth ASC, id ASC
-        LIMIT 1
+        LIMIT 5000
         """
-    ).fetchone()
+    ).fetchall()
+    if not rows:
+        return None
+    source_counts = fetched_counts_by(conn, "source_type") if source_type_limits else {}
+    domain_counts = fetched_counts_by(conn, "domain") if domain_limits else {}
+    for row in rows:
+        source_type = row["source_type"]
+        domain = row["domain"]
+        if source_type_limits and source_counts.get(source_type, 0) >= source_type_limits.get(source_type, 10**9):
+            continue
+        if domain_limits and domain_counts.get(domain, 0) >= domain_limits.get(domain, 10**9):
+            continue
+        return row
+    return None
+
+
+def fetched_counts_by(conn: sqlite3.Connection, column: str) -> dict[str, int]:
+    if column not in {"source_type", "domain"}:
+        raise ValueError("unsupported frontier count column")
+    rows = conn.execute(
+        f"SELECT {column} AS name, COUNT(*) AS count FROM frontier_urls WHERE status = 'fetched' GROUP BY {column}"
+    ).fetchall()
+    return {str(row["name"]): int(row["count"]) for row in rows}
 
 
 def set_frontier_status(
@@ -372,6 +407,24 @@ def insert_chunk_vector(conn: sqlite3.Connection, chunk_id: int, vector: dict[st
     )
 
 
+def insert_semantic_vector(
+    conn: sqlite3.Connection,
+    chunk_id: int,
+    *,
+    model_id: str,
+    dim: int,
+    body_hash: str,
+    vector: dict[str, float],
+) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO semantic_vectors(chunk_id, model_id, dim, body_hash, vector_json)
+        VALUES(?, ?, ?, ?, ?)
+        """,
+        (chunk_id, model_id, dim, body_hash, json.dumps(vector, sort_keys=True)),
+    )
+
+
 def insert_document_fingerprint(conn: sqlite3.Connection, document_id: int, simhash: int) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO document_fingerprints(document_id, simhash) VALUES(?, ?)",
@@ -398,7 +451,7 @@ def hamming_distance(left: int, right: int) -> int:
 
 
 def counts(conn: sqlite3.Connection) -> dict[str, int]:
-    names = ["frontier_urls", "fetches", "documents", "links", "chunks", "claims", "chunk_vectors"]
+    names = ["frontier_urls", "fetches", "documents", "links", "chunks", "claims", "chunk_vectors", "semantic_vectors"]
     result = {}
     for name in names:
         result[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
@@ -539,6 +592,98 @@ def hybrid_search_chunks(conn: sqlite3.Connection, query: str, query_vector: dic
     ).fetchall()
     by_id = {int(row["id"]): row for row in rows}
     return [by_id[chunk_id] for chunk_id in ordered_ids if chunk_id in by_id]
+
+
+def hybrid_search_chunk_details(
+    conn: sqlite3.Connection,
+    query: str,
+    query_vector: dict[str, float],
+    semantic_query_vector: dict[str, float] | None,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    candidates: dict[int, dict[str, Any]] = {}
+
+    lexical_rows = search_chunks(conn, query, limit=max(limit * 4, 40))
+    for rank, row in enumerate(lexical_rows, start=1):
+        add_rank_signal(candidates, int(row["id"]), "bm25", rank, 1.0 / (60 + rank))
+
+    vector_rows = conn.execute(
+        """
+        SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title, v.vector_json
+        FROM chunk_vectors v
+        JOIN chunks c ON c.id = v.chunk_id
+        JOIN documents d ON d.id = c.document_id
+        """
+    ).fetchall()
+    scored = []
+    for row in vector_rows:
+        score = cosine_similarity(query_vector, json.loads(row["vector_json"]))
+        if score > 0:
+            scored.append((score, row))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    for rank, (_, row) in enumerate(scored[: max(limit * 4, 40)], start=1):
+        add_rank_signal(candidates, int(row["id"]), "sparse-vector", rank, 1.0 / (60 + rank))
+
+    if semantic_query_vector:
+        semantic_rows = conn.execute(
+            """
+            SELECT c.id, s.vector_json
+            FROM semantic_vectors s
+            JOIN chunks c ON c.id = s.chunk_id
+            """
+        ).fetchall()
+        semantic_scored = []
+        for row in semantic_rows:
+            score = cosine_similarity(semantic_query_vector, json.loads(row["vector_json"]))
+            if score > 0:
+                semantic_scored.append((score, row))
+        semantic_scored.sort(key=lambda item: item[0], reverse=True)
+        for rank, (_, row) in enumerate(semantic_scored[: max(limit * 4, 40)], start=1):
+            add_rank_signal(candidates, int(row["id"]), "semantic-vector", rank, 1.0 / (60 + rank))
+
+    if not candidates:
+        rows = lexical_rows[:limit]
+        return [row_to_detail(row, 0.0, ["fallback"]) for row in rows]
+
+    ordered = sorted(candidates.items(), key=lambda item: item[1]["score"], reverse=True)[:limit]
+    ordered_ids = [chunk_id for chunk_id, _ in ordered]
+    placeholders = ",".join("?" for _ in ordered_ids)
+    rows = conn.execute(
+        f"""
+        SELECT c.id, c.content, c.novelty_score, c.metadata_json, d.url, d.title
+        FROM chunks c
+        JOIN documents d ON d.id = c.document_id
+        WHERE c.id IN ({placeholders})
+        """,
+        ordered_ids,
+    ).fetchall()
+    by_id = {int(row["id"]): row for row in rows}
+    details = []
+    for chunk_id, trace in ordered:
+        row = by_id.get(chunk_id)
+        if row is not None:
+            details.append(row_to_detail(row, float(trace["score"]), trace["signals"]))
+    return details
+
+
+def add_rank_signal(candidates: dict[int, dict[str, Any]], chunk_id: int, signal: str, rank: int, score: float) -> None:
+    item = candidates.setdefault(chunk_id, {"score": 0.0, "signals": []})
+    item["score"] += score
+    item["signals"].append({"signal": signal, "rank": rank})
+
+
+def row_to_detail(row: sqlite3.Row, retrieval_score: float, signals: list[Any]) -> dict[str, Any]:
+    return {
+        "chunk_id": int(row["id"]),
+        "title": row["title"] or row["url"],
+        "url": row["url"],
+        "novelty_score": float(row["novelty_score"]),
+        "retrieval_score": retrieval_score,
+        "retrieval_signals": signals,
+        "content": row["content"],
+    }
 
 
 def cosine_similarity(left: dict[str, float], right: dict[str, float]) -> float:

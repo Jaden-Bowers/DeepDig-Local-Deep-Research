@@ -71,12 +71,18 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--stackexchange-site", default=None)
     run.add_argument("--stackexchange-max-results", type=int)
     run.add_argument("--mailing-list-query", action="append", default=[])
+    run.add_argument("--no-llm-docs", action="store_true", help="Disable /llms.txt and markdown mirror probes")
+    run.add_argument("--playwright-fallback", action="store_true", help="Try Playwright rendering for JavaScript-heavy pages")
+    run.add_argument("--source-type-limit", action="append", default=[], metavar="TYPE=N", help="Limit fetched sources for a source type")
+    run.add_argument("--domain-limit", action="append", default=[], metavar="DOMAIN=N", help="Limit fetched sources from a domain")
     add_llm_args(run)
     run.add_argument("--no-robots", action="store_true")
     run.add_argument("--request-delay", type=float)
     run.add_argument("--no-claims", action="store_true")
     run.add_argument("--claim-score-threshold", type=float)
     run.add_argument("--claim-limit", type=int)
+    run.add_argument("--claim-chunk-limit", type=int)
+    run.add_argument("--claim-time-budget", type=int, help="Seconds to spend extracting finding cards after crawl")
 
     resume = sub.add_parser("resume", help="Resume a run")
     resume.add_argument("--run", required=True)
@@ -116,6 +122,37 @@ def resolve_llm_base_url(value: str | None) -> str | None:
     return os.getenv("DEEPDIG_LLM_BASE_URL") or DEFAULT_LLM_BASE_URLS[0]
 
 
+def parse_limit_pairs(values: list[str]) -> dict[str, int]:
+    parsed: dict[str, int] = {}
+    for value in values:
+        if "=" not in value:
+            raise ValueError(f"Expected NAME=N, got {value!r}")
+        name, raw_count = value.split("=", 1)
+        name = name.strip()
+        if not name:
+            raise ValueError(f"Missing name in limit {value!r}")
+        try:
+            count = int(raw_count)
+        except ValueError as exc:
+            raise ValueError(f"Limit count must be an integer in {value!r}") from exc
+        if count < 0:
+            raise ValueError(f"Limit count must be non-negative in {value!r}")
+        parsed[name] = count
+    return parsed
+
+
+def config_limit_map(file_config: dict, key: str) -> dict[str, int]:
+    value = file_config.get(key, {})
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be an object of name to integer limits")
+    result: dict[str, int] = {}
+    for name, count in value.items():
+        result[str(name)] = max(0, int(count))
+    return result
+
+
 def command_run(args: argparse.Namespace) -> int:
     file_config = load_config(args.config)
     run_dir = create_run_dir(args.goal, args.out)
@@ -124,6 +161,10 @@ def command_run(args: argparse.Namespace) -> int:
     sitemap_urls = list_from_config(file_config, "sitemap_urls") + args.sitemap_url
     max_urls = int(value_from_args_or_config(args.max_urls, file_config, "max_urls", 1000))
     min_sources = int(value_from_args_or_config(args.min_sources, file_config, "min_sources", 1000))
+    source_type_limits = config_limit_map(file_config, "source_type_limits")
+    source_type_limits.update(parse_limit_pairs(args.source_type_limit))
+    domain_limits = config_limit_map(file_config, "domain_limits")
+    domain_limits.update({name.lower(): value for name, value in parse_limit_pairs(args.domain_limit).items()})
     config = RunConfig(
         goal=args.goal,
         run_dir=run_dir,
@@ -148,6 +189,10 @@ def command_run(args: argparse.Namespace) -> int:
         stackexchange_site=str(value_from_args_or_config(args.stackexchange_site, file_config, "stackexchange_site", "stackoverflow")),
         stackexchange_max_results=int(value_from_args_or_config(args.stackexchange_max_results, file_config, "stackexchange_max_results", 30)),
         mailing_list_queries=list_from_config(file_config, "mailing_list_queries") + args.mailing_list_query,
+        discover_llm_docs=bool(file_config.get("discover_llm_docs", True)) and not args.no_llm_docs,
+        playwright_fallback=bool(args.playwright_fallback or file_config.get("playwright_fallback", False)),
+        source_type_limits=source_type_limits,
+        domain_limits=domain_limits,
         llm_base_url=None if args.disable_llm else resolve_llm_base_url(args.llm_base_url),
         llm_model=args.llm_model,
         disable_llm=args.disable_llm,
@@ -156,6 +201,8 @@ def command_run(args: argparse.Namespace) -> int:
         extract_claims=not args.no_claims and bool(file_config.get("extract_claims", True)),
         claim_score_threshold=float(value_from_args_or_config(args.claim_score_threshold, file_config, "claim_score_threshold", 8.0)),
         claim_limit=int(value_from_args_or_config(args.claim_limit, file_config, "claim_limit", 24)),
+        claim_chunk_limit=int(value_from_args_or_config(args.claim_chunk_limit, file_config, "claim_chunk_limit", 12)),
+        claim_time_budget_seconds=int(value_from_args_or_config(args.claim_time_budget, file_config, "claim_time_budget_seconds", 300)),
     )
     result = start_run(config)
     print(json.dumps(result, indent=2))

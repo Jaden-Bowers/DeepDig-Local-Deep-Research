@@ -146,6 +146,25 @@ def sparse_hash_vector(text: str, dimensions: int = 256) -> dict[str, float]:
     return {key: round(value / norm, 6) for key, value in vector.items()}
 
 
+def semantic_hash_vector(text: str, dimensions: int = 768) -> dict[str, float]:
+    tokens = tokenize(text)
+    if not tokens:
+        return {}
+    features = Counter(tokens)
+    for left, right in zip(tokens, tokens[1:]):
+        features[f"{left} {right}"] += 0.65
+    vector: dict[str, float] = {}
+    for token, count in features.items():
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=4, person=b"semantic").digest()
+        bucket = int.from_bytes(digest, "big") % dimensions
+        key = str(bucket)
+        vector[key] = vector.get(key, 0.0) + 1.0 + math.log(float(count))
+    norm = sum(value * value for value in vector.values()) ** 0.5
+    if not norm:
+        return vector
+    return {key: round(value / norm, 6) for key, value in vector.items()}
+
+
 def simhash(text: str) -> int:
     tokens = tokenize(text)
     if not tokens:

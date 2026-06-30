@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 
 from deepdig import db
+from deepdig.frontier import frontier_decision
+from deepdig.llm_docs import llm_doc_candidates
 from deepdig.research import RunConfig, create_run_dir, export_bundle, resume_run, retrieve_chunks, start_run, status
-from deepdig.scoring import simhash, sparse_hash_vector
+from deepdig.scoring import semantic_hash_vector, simhash, sparse_hash_vector
 from deepdig.util import canonicalize_url
 
 
@@ -84,6 +86,34 @@ class DeepdigCoreTests(unittest.TestCase):
         vector = sparse_hash_vector(text)
         self.assertTrue(vector)
         self.assertAlmostEqual(sum(value * value for value in vector.values()), 1.0, places=4)
+        semantic = semantic_hash_vector(text)
+        self.assertTrue(semantic)
+        self.assertAlmostEqual(sum(value * value for value in semantic.values()), 1.0, places=4)
+
+    def test_frontier_filters_low_value_github_urls(self) -> None:
+        self.assertFalse(frontier_decision("https://github.com/login", source_type="page-link").allowed)
+        self.assertFalse(frontier_decision("https://github.com/org/repo/issues?q=is%3Aopen", source_type="page-link").allowed)
+        self.assertFalse(frontier_decision("https://example.com/signup", source_type="page-link", anchor_text="Sign up").allowed)
+        allowed = frontier_decision("https://example.com/llms.txt", source_type="searxng")
+        self.assertTrue(allowed.allowed)
+        self.assertGreater(allowed.priority_delta, 0)
+
+    def test_llm_doc_candidates_probe_roots_and_markdown_mirror(self) -> None:
+        candidates = llm_doc_candidates("https://example.com/docs/intro")
+        self.assertIn("https://example.com/llms.txt", candidates)
+        self.assertIn("https://example.com/llms-full.txt", candidates)
+        self.assertIn("https://example.com/docs/intro.md", candidates)
+        self.assertEqual(llm_doc_candidates("file:///tmp/notes.md"), [])
+
+    def test_next_pending_respects_source_type_limits(self) -> None:
+        conn = db.connect(self.tmp / "quota.sqlite")
+        db.initialize(conn, "quota", {})
+        db.add_frontier_url(conn, "https://example.com/a", parent_url=None, discovery_query=None, source_type="page-link", depth=0, priority_score=10)
+        db.add_frontier_url(conn, "https://example.com/b", parent_url=None, discovery_query=None, source_type="page-link", depth=0, priority_score=9)
+        first = db.next_pending(conn)
+        self.assertIsNotNone(first)
+        db.set_frontier_status(conn, int(first["id"]), "fetched")
+        self.assertIsNone(db.next_pending(conn, source_type_limits={"page-link": 1}))
 
     def test_run_status_resume_export(self) -> None:
         run_dir = create_run_dir("find niche crawler facts", str(self.tmp / "run"))
@@ -184,6 +214,8 @@ class DeepdigCoreTests(unittest.TestCase):
         start_run(config)
         results = retrieve_chunks(run_dir, "claim follow-up high priority crawl seeds", limit=3)
         self.assertTrue(results)
+        self.assertIn("retrieval_signals", results[0])
+        self.assertTrue(results[0]["retrieval_signals"])
         self.assertIn("follow-up", results[0]["content"])
 
 
